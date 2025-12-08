@@ -7,11 +7,10 @@ import random
 import sys
 import os
 
-# --- Configuration & Constants ---
-# Hardcoded configuration for the 5 processes as per [cite: 100]
+# config
 PORTS = {1: 5001, 2: 5002, 3: 5003, 4: 5004, 5: 5005}
 HOST = 'localhost'
-DELAY = 3  # Seconds of network delay [cite: 102]
+DELAY = 3
 
 class Block:
     def __init__(self, sender, receiver, amount, prev_hash, nonce=None, current_hash=None):
@@ -34,52 +33,47 @@ class Block:
                      data['prev_hash'], data['nonce'], data['hash'])
 
     def calculate_hash_input(self, nonce):
-        # Format: Txns || Nonce || PrevHash [cite: 31]
         txn_string = f"{self.sender},{self.receiver},{self.amount}"
         return f"{txn_string}{nonce}{self.prev_hash}"
 
 class BlockchainNode:
     def __init__(self, node_id):
         self.node_id = node_id
-        self.blockchain = [] # List of committed blocks [cite: 19]
-        self.balances = {1: 100, 2: 100, 3: 100, 4: 100, 5: 100} # Initial balance [cite: 22]
+        self.blockchain = []
+        self.balances = {1: 100, 2: 100, 3: 100, 4: 100, 5: 100}
         self.filename = f"state_{node_id}.json"
         
-        # Paxos State (volatile + persistent)
-        self.ballot_num = [0, node_id, 0] # <seq_num, proc_id, depth> 
+        # paxos state
+        self.ballot_num = [0, node_id, 0]
         self.accept_num = [0, 0, 0]
         self.accept_val = None
         self.pending_txn = None
         
-        # Leader State (volatile)
+        # leader state
         self.promises = []
         self.accepted_counts = 0
         self.is_leader = False
         
-        # Networking
+        # networking
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind((HOST, PORTS[node_id]))
         self.running = True
         self.paused = False
 
-        # Load state if exists (Crash Recovery) [cite: 93]
         self.recover_state()
 
-    # --- 1. Networking & Utilities ---
+    # --- network/utils ---
     
+    # simulates network delay and sends message to specified port
     def send_msg(self, target_id, msg):
-        """Simulates network delay and sends JSON message."""
         def delayed_send():
             if self.paused: return 
-            time.sleep(DELAY) # [cite: 102]
+            time.sleep(DELAY)
             try:
                 data = json.dumps(msg).encode('utf-8')
-                # In a real scenario, we might use TCP, but UDP is simpler for this structure
-                # We assume direct connection logic here.
                 self.sock.sendto(data, (HOST, PORTS[target_id]))
             except Exception as e:
                 print(f"Error sending to {target_id}: {e}")
-        
         threading.Thread(target=delayed_send).start()
 
     def broadcast(self, msg):
@@ -89,42 +83,35 @@ class BlockchainNode:
     def log(self, message):
         print(f"[Node {self.node_id}] {message}")
 
-    # --- 2. Blockchain Logic ---
+    # --- blockchain ---
 
     def get_last_hash(self):
         if not self.blockchain:
-            return "0" * 64 # Genesis prev_hash
+            return "0" * 64
         return self.blockchain[-1].hash
 
     def perform_pow(self, block):
-        """Finds a nonce such that hash ends in 0-4 """
-        self.log("Mining Proof of Work...")
+        self.log("Mining PoW")
         while True:
             nonce = ''.join(random.choices('abcdefghijklmnopqrstuvwxyz0123456789', k=8))
             inp = block.calculate_hash_input(nonce)
             h = hashlib.sha256(inp.encode()).hexdigest()
-            # Check last character is digit 0-4 [cite: 42]
             if h[-1] in ['0', '1', '2', '3', '4']:
                 block.nonce = nonce
                 block.hash = h
-                self.log(f"PoW Found! Nonce: {nonce}, Hash: {h}") # [cite: 106]
+                self.log(f"PoW found. Nonce: {nonce}, Hash: {h}")
                 return
             if not self.running: return
 
     def update_balance(self, sender, receiver, amount):
-        # Update local table [cite: 60]
         self.balances[sender] -= amount
         self.balances[receiver] += amount
 
-    # --- 3. Persistence ---
-
     def persist_state(self, block=None, status="tentative"):
-        """Writes blockchain/table to disk. [cite: 81]"""
         state = {
             "blockchain": [b.to_dict() for b in self.blockchain],
             "balances": self.balances,
             "ballot_num": self.ballot_num
-            # If we had a tentative block, we'd save it here too
         }
         with open(self.filename, 'w') as f:
             json.dump(state, f)
@@ -135,37 +122,33 @@ class BlockchainNode:
                 data = json.load(f)
                 self.blockchain = [Block.from_dict(b) for b in data["blockchain"]]
                 self.balances = {int(k): v for k,v in data["balances"].items()}
-                # Ballot recovery: Reset volatile Paxos state for new round
-                # but keep depth consistent
                 saved_ballot = data.get("ballot_num", [0, self.node_id, 0])
                 self.ballot_num = [saved_ballot[0], self.node_id, len(self.blockchain)]
-            self.log("State recovered from disk.")
+            self.log("state recovered from disk")
 
-    # --- 4. Paxos Implementation ---
+    # --- paxos ---
 
+    # prepare phase
     def start_paxos(self, receiver, amount):
-        """Phase 1: Prepare"""
-        # Check balance [cite: 90]
         if self.balances[self.node_id] < amount:
             print("Insufficient funds.")
             return
 
         depth = len(self.blockchain)
-        # Increment sequence number for new attempt
         self.ballot_num = [self.ballot_num[0] + 1, self.node_id, depth]
         
         self.promises = []
         self.is_leader = True
-        self.current_txn = (self.node_id, receiver, amount) # Store proposed txn
+        self.current_txn = (self.node_id, receiver, amount)
         self.pending_txn = self.current_txn
         
         msg = {
             "type": "PREPARE",
-            "sender_id": self.node_id, # ADD THIS
+            "sender_id": self.node_id,
             "ballot": self.ballot_num,
-            "depth": depth # Explicitly sending depth helps
+            "depth": depth
         }
-        self.log(f"Starting Leader Election for depth {depth}. Sending PREPARE {self.ballot_num}")
+        self.log(f"starting leader election for depth {depth}. Sending PREPARE {self.ballot_num}")
         self.broadcast(msg)
 
     def handle_message(self, msg_data):
@@ -173,28 +156,23 @@ class BlockchainNode:
         m_type = msg["type"]
         sender_id = msg.get("sender_id")
         
-        # Ballot unpacking: <seq, pid, depth>
         m_ballot = msg.get("ballot")
-        
         current_depth = len(self.blockchain)
         
-        # 1. Check if the incoming message implies a longer blockchain
-        # We look for specific keys that indicate depth
         remote_depth = -1
         if "ballot" in msg:
-            remote_depth = msg["ballot"][2] # <seq, pid, depth>
+            remote_depth = msg["ballot"][2]
         elif "depth" in msg:
             remote_depth = msg["depth"]
         elif "blockchain_len" in msg:
              remote_depth = msg["blockchain_len"]
              
-        # If we are behind, request a sync and IGNORE the current Paxos message
+        # if behind, request sync and ignore current Paxos message
         if remote_depth > len(self.blockchain):
-            self.log(f"Detected staleness. My depth: {len(self.blockchain)}, Remote: {remote_depth}. Requesting Sync...")
+            self.log(f"detected staleness. Local depth: {len(self.blockchain)}, Remote: {remote_depth}. Requesting sync..")
             self.request_sync(sender_id)
             return
 
-        # 2. Handle Sync Messages
         if m_type == "SYNC_REQ":
             self.handle_sync_req(msg["from_idx"], sender_id)
             return
@@ -202,12 +180,10 @@ class BlockchainNode:
             self.handle_sync_resp(msg["blocks"])
             return
         
-        # --- ACCEPTOR LOGIC ---
+        # acceptor logic
         if m_type == "PREPARE":
-            # 1. Check for stale depth (if proposer is behind)
             if m_ballot[2] < current_depth:
-                self.log(f"Received stale PREPARE {m_ballot}. My depth: {current_depth}. NACKing.")
-                # Reject with NACK and provide current depth for sync
+                self.log(f"received stale PREPARE {m_ballot}. My depth: {current_depth}. NACKing")
                 nack = {
                     "type": "NACK",
                     "sender_id": self.node_id,
@@ -216,47 +192,37 @@ class BlockchainNode:
                 self.send_msg(msg["sender_id"], nack)
                 return
             
-            # Standard Paxos Prepare Check
-            # If msg ballot > my promised ballot
+            # check prepare
             if m_ballot >= self.ballot_num:
                 self.ballot_num = m_ballot
-                # Send Promise
                 reply = {
                     "type": "PROMISE",
-                    "sender_id": self.node_id, # Ensure sender_id is here too
+                    "sender_id": self.node_id, 
                     "ballot": self.ballot_num,
                     "accept_num": self.accept_num,
-                    "accept_val": self.accept_val # Send back any previously accepted val
+                    "accept_val": self.accept_val 
                 }
                 self.send_msg(m_ballot[1], reply)
             else:
-                self.log(f"Received PREPARE {m_ballot}. Rejected: already promised {self.ballot_num}.")
-                # Standard rejection (implicitly NACK by sending PROMISE for higher ballot)
+                self.log(f"received PREPARE {m_ballot}. Rejected: already promised {self.ballot_num}.")
 
         elif m_type == "ACCEPT":
-            # [cite: 58]
             if m_ballot >= self.ballot_num:
                 self.ballot_num = m_ballot
                 self.accept_num = m_ballot
                 self.accept_val = msg["block"]
-                
-                # Write tentative to disk (Simulated by generic persist here) [cite: 83]
-                # In full implementation, mark this specific block as tentative in a separate file or log
                 
                 reply = {
                     "type": "ACCEPTED",
                     "ballot": self.ballot_num,
                     "block": self.accept_val
                 }
-                # Reply to Leader (and usually learners, but here leader drives decision)
                 self.send_msg(m_ballot[1], reply)
 
         elif m_type == "DECIDE":
-            # [cite: 60, 84]
             block_data = msg["block"]
             new_block = Block.from_dict(block_data)
             
-            # Idempotency check
             if len(self.blockchain) > 0 and self.blockchain[-1].hash == new_block.hash:
                 return 
 
@@ -265,52 +231,41 @@ class BlockchainNode:
             self.persist_state(status="decided")
             self.log(f"Block Committed. Depth: {len(self.blockchain)}. Balance Updated.")
             
-            # Reset Paxos state for next depth [cite: 66, 67]
             self.ballot_num = [0, self.node_id, len(self.blockchain)]
             self.accept_num = [0, 0, 0]
             self.accept_val = None
 
 
-        # --- LEADER LOGIC ---
+        # leader logic
         elif m_type == "PROMISE":
             if not self.is_leader: return
-            # Verify this promise is for my current round
+
             if msg["ballot"] == self.ballot_num:
                 self.promises.append(msg)
                 
-                # Check Majority (3 out of 5)
                 if len(self.promises) == 3:
-                    self.log("Majority Promises received.")
-                    # If any acceptor had a value, adopt the one with highest accept_num
-                    # (Simplified here: assuming we propose our own new txn if no conflict)
-                    
-                    # Create Block
+                    self.log("leader has received majority")
+
                     sender, receiver, amount = self.current_txn
                     prev_hash = self.get_last_hash()
                     
                     new_block = Block(sender, receiver, amount, prev_hash)
-                    
-                    # Compute Nonce (Heavy operation) [cite: 56]
                     self.perform_pow(new_block)
                     
-                    # Send Accept
                     accept_msg = {
                         "type": "ACCEPT",
                         "ballot": self.ballot_num,
                         "block": new_block.to_dict()
                     }
                     self.broadcast(accept_msg)
-                    self.accepted_counts = 0 # Reset for next phase
+                    self.accepted_counts = 0 
                     
         elif m_type == "NACK":
-            # Someone says they're ahead of us
-            # 1) Try to sync to their chain
             if sender_id is not None:
                 self.request_sync(sender_id)
 
-            # 2) Give up this leadership attempt
             if self.is_leader:
-                self.log("Received NACK as leader; aborting current round.")
+                self.log("received NACK as leader, aborting current round.")
                 self.is_leader = False
                 self.promises = []
                 self.accepted_counts = 0
@@ -320,29 +275,27 @@ class BlockchainNode:
             if not self.is_leader: return
             if msg["ballot"] == self.ballot_num:
                 self.accepted_counts += 1
-                if self.accepted_counts == 3: # Majority
-                    self.log("Majority Accepted. Deciding...")
+                if self.accepted_counts == 3:
+                    self.log("majority Accepted. Deciding..")
                     decide_msg = {
                                 "type": "DECIDE",
-                                "sender_id": self.node_id, # ADD THIS
+                                "sender_id": self.node_id,
                                 "block": msg["block"],
                             }
-                    self.broadcast(decide_msg) # Includes self
+                    self.broadcast(decide_msg)
+
     def request_sync(self, target_id):
-        """Sends a request to a peer to get missing blocks."""
         msg = {
             "type": "SYNC_REQ",
             "sender_id": self.node_id,
-            "from_idx": len(self.blockchain) # I need blocks starting from here
+            "from_idx": len(self.blockchain) 
         }
         self.send_msg(target_id, msg)
 
     def handle_sync_req(self, from_idx, target_id):
-        """Standard Node: Sends blocks to the lagging node."""
         if from_idx >= len(self.blockchain):
-            return # They are actually up to date
+            return
 
-        # Get the slice of missing blocks
         missing_blocks = [b.to_dict() for b in self.blockchain[from_idx:]]
         
         msg = {
@@ -353,23 +306,19 @@ class BlockchainNode:
         self.send_msg(target_id, msg)
 
     def handle_sync_resp(self, new_blocks_data):
-        """Lagging Node: Processes received blocks and updates state."""
-        self.log(f"Received {len(new_blocks_data)} blocks from sync.")
+        self.log(f"received {len(new_blocks_data)} blocks from sync")
         
         for b_data in new_blocks_data:
             block = Block.from_dict(b_data)
             
-            # Validation: Verify Hash Pointer
             last_hash = self.get_last_hash()
             if block.prev_hash != last_hash:
                 self.log("Sync Error: Hash chain mismatch. Discarding.")
                 return 
             
-            # Append and Update State
             self.blockchain.append(block)
             self.update_balance(block.sender, block.receiver, block.amount)
             
-        # Persist the fully updated chain to disk
         self.persist_state(status="decided")
         self.log(f"Sync Complete. New Depth: {len(self.blockchain)}")
 
@@ -380,7 +329,7 @@ class BlockchainNode:
                 self.log("Retrying pending transaction after sync.")
                 self.start_paxos(receiver, amount)
         
-    # --- 5. Main Loop & CLI ---
+    # --- cli ---
     
     def listen(self):
         while self.running:
@@ -394,7 +343,7 @@ class BlockchainNode:
                 pass
 
     def run_ui(self):
-        print(f"Node {self.node_id} Started.")
+        print(f"node {self.node_id} started")
         threading.Thread(target=self.listen).start()
         
         while True:
@@ -402,7 +351,7 @@ class BlockchainNode:
                 cmd = input(f"Node-{self.node_id}>> ").strip().split()
                 if not cmd: continue
                 
-                if cmd[0] == "moneyTransfer": # [cite: 89]
+                if cmd[0] == "moneyTransfer":
                     # usage: moneyTransfer dest_id amount
                     if len(cmd) < 3: 
                         print("Usage: moneyTransfer <dest_id> <amount>")
@@ -411,20 +360,20 @@ class BlockchainNode:
                     amt = float(cmd[2])
                     self.start_paxos(dest, amt)
                     
-                elif cmd[0] == "failProcess": # [cite: 91]
+                elif cmd[0] == "failProcess":
                     self.paused = True
                     print("Process Failed (Paused).")
                     
-                elif cmd[0] == "fixProcess": # [cite: 92]
+                elif cmd[0] == "fixProcess": 
                     self.paused = False
                     self.recover_state()
                     print("Process Restarted.")
                     
-                elif cmd[0] == "printBlockchain": # [cite: 94]
+                elif cmd[0] == "printBlockchain": 
                     for b in self.blockchain:
                         print(f"{b.to_dict()}")
                         
-                elif cmd[0] == "printBalance": # [cite: 95]
+                elif cmd[0] == "printBalance":
                     print(f"[Node {self.node_id}] BALANCE {json.dumps(self.balances, sort_keys=True)}")
                     
             except Exception as e:
@@ -432,7 +381,7 @@ class BlockchainNode:
 
 if __name__ == "__main__":
     if len(sys.argv) != 2:
-        print("Usage: python node.py <node_id (1-5)>")
+        print("ERROR python node.py <node_id (1-5)>")
         sys.exit(1)
         
     node_id = int(sys.argv[1])
