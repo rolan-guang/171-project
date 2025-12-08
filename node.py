@@ -128,7 +128,6 @@ class BlockchainNode:
 
     # --- paxos ---
 
-    # prepare phase
     def start_paxos(self, receiver, amount):
         if self.balances[self.node_id] < amount:
             print("Insufficient funds.")
@@ -167,7 +166,6 @@ class BlockchainNode:
         elif "blockchain_len" in msg:
              remote_depth = msg["blockchain_len"]
              
-        # if behind, request sync and ignore current Paxos message
         if remote_depth > len(self.blockchain):
             self.log(f"detected staleness. Local depth: {len(self.blockchain)}, Remote: {remote_depth}. Requesting sync..")
             self.request_sync(sender_id)
@@ -192,7 +190,6 @@ class BlockchainNode:
                 self.send_msg(msg["sender_id"], nack)
                 return
             
-            # check prepare
             if m_ballot >= self.ballot_num:
                 self.ballot_num = m_ballot
                 reply = {
@@ -324,7 +321,6 @@ class BlockchainNode:
 
         if self.pending_txn is not None and not self.is_leader:
             sender, receiver, amount = self.pending_txn
-            # only retry if we still have enough balance
             if self.balances[self.node_id] >= amount:
                 self.log("Retrying pending transaction after sync.")
                 self.start_paxos(receiver, amount)
@@ -352,7 +348,6 @@ class BlockchainNode:
                 if not cmd: continue
                 
                 if cmd[0] == "moneyTransfer":
-                    # usage: moneyTransfer dest_id amount
                     if len(cmd) < 3: 
                         print("Usage: moneyTransfer <dest_id> <amount>")
                         continue
